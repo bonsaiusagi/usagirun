@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#050607">
+<title>USAGI RUN — 走れ、うさぎ。</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link href="https://fonts.googleapis.com/css2?family=Zen+Kaku+Gothic+New:wght@700;900&family=IBM+Plex+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #050607;
+  --fg: #e8e6df;
+  --mute: #6b7480;
+  --jade: #43e6a0;
+  --shu: #ff4d36;
+  --mono: 'IBM Plex Mono', monospace;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: 'Zen Kaku Gothic New', sans-serif;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: 12px;
+  touch-action: manipulation;
+}
+#wrap {
+  width: 100%;
+  max-width: 960px;
+}
+#gameCanvas {
+  width: 100%;
+  display: block;
+  image-rendering: pixelated;
+  border: 1px solid #1a1f22;
+  border-radius: 8px;
+  background: #000;
+}
+#jumpBtn {
+  display: block;
+  width: 100%;
+  margin-top: 14px;
+  padding: 26px;
+  font-family: 'Zen Kaku Gothic New', sans-serif;
+  font-weight: 900;
+  font-size: 24px;
+  letter-spacing: 6px;
+  color: #050607;
+  background: var(--jade);
+  border: none;
+  border-radius: 14px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform .06s;
+}
+#jumpBtn:active { transform: scale(.97); }
+.hint {
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 2px;
+  color: var(--mute);
+  margin-top: 10px;
+}
+footer {
+  margin-top: 18px;
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 3px;
+  color: #2e353b;
+}
+footer a { color: var(--mute); text-decoration: none; }
+</style>
+</head>
+<body>
+
+<div id="wrap">
+  <canvas id="gameCanvas" width="960" height="540"></canvas>
+  <button id="jumpBtn">JUMP</button>
+  <div class="hint">クリック / タップ / スペースキーでジャンプ（2段ジャンプ可）</div>
+</div>
+
+<footer><a href="https://bonsaiusagi.com">BONSAIUSAGI.COM</a></footer>
+
+<script>
+'use strict';
+const cv = document.getElementById('gameCanvas');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+const U = 4;                 // ピクセルアートの1ドット
+const GROUND_Y = H - 90;     // 地面の上端
+
+/* ================= 状態 ================= */
+const S = {
+  mode: 'title',   // title | play | over
+  t: 0,            // フレーム
+  dist: 0,         // 走行距離(スコア)
+  speed: 5,
+  baseSpeed: 5,
+  boostT: 0,       // スピードアップ残りフレーム
+  stamina: 100,
+  best: Number(localStorage.getItem('usagirun_best') || 0),
+  items: [],       // {x,y,type}
+  obstacles: [],   // {x,w,h,type}
+  particles: [],
+  msgs: [],        // 取得表示 {x,y,text,color,t}
+  hurtT: 0,
+};
+const rabbit = { y: GROUND_Y, vy: 0, jumps: 0, anim: 0 };
+
+/* ================= バイオーム ================= */
+const BIOMES = [
+  { name: 'MEADOW — 草原', sky: ['#9ed9f7', '#c9ecff'], far: '#7fb069', mid: '#5a8f4f', ground: '#6aa84f', dirt: '#8d6e4a', accent: '#f4e04d' },
+  { name: 'RIVERSIDE — 川沿い', sky: ['#ffd9a0', '#ffeecb'], far: '#c98f5a', mid: '#4d96ff', ground: '#86b049', dirt: '#7a6a52', accent: '#bde0fe' },
+  { name: 'HOME — おうちの中', sky: ['#e8d5b7', '#f2e6cf'], far: '#c9a87e', mid: '#8a6f52', ground: '#a9746e', dirt: '#7d544f', accent: '#ffb4a2' },
+];
+const BIOME_LEN = 2600;      // 距離ごとに切替
+function biomeIndex(d) { return Math.floor(d / BIOME_LEN) % BIOMES.length; }
+function biomeBlend(d) {     // 切替の境目でクロスフェード
+  const p = (d % BIOME_LEN) / BIOME_LEN;
+  return p > 0.92 ? (p - 0.92) / 0.08 : 0;
+}
+
+/* ================= 入力 ================= */
+function jump() {
+  if (S.mode === 'title') { start(); return; }
+  if (S.mode === 'over') { start(); return; }
+  if (rabbit.jumps < 2) {
+    rabbit.vy = rabbit.jumps === 0 ? -13.5 : -11;
+    rabbit.jumps++;
+    puff(140, rabbit.y + 60);
+  }
+}
+document.getElementById('jumpBtn').addEventListener('pointerdown', e => { e.preventDefault(); jump(); });
+cv.addEventListener('pointerdown', e => { e.preventDefault(); jump(); });
+addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); jump(); }
+});
+
+function start() {
+  S.mode = 'play';
+  S.t = 0; S.dist = 0; S.speed = S.baseSpeed = 5;
+  S.stamina = 100; S.boostT = 0; S.hurtT = 0;
+  S.items = []; S.obstacles = []; S.particles = []; S.msgs = [];
+  nextItem = 400; nextObs = 700;
+  rabbit.y = GROUND_Y; rabbit.vy = 0; rabbit.jumps = 0;
+}
+
+/* ================= スポーン ================= */
+let nextItem = 400, nextObs = 700;
+function spawn() {
+  if (S.dist > nextItem) {
+    nextItem = S.dist + 220 + Math.random() * 300;
+    const r = Math.random();
+    const type = r < 0.5 ? 'carrot' : r < 0.8 ? 'timothy' : 'toy';
+    const high = Math.random() < 0.45;
+    S.items.push({ x: W + 60, y: high ? GROUND_Y - 90 - Math.random() * 70 : GROUND_Y - 10, type });
+  }
+  if (S.dist > nextObs) {
+    nextObs = S.dist + 330 + Math.random() * 420;
+    const b = biomeIndex(S.dist);
+    const type = b === 0 ? 'rock' : b === 1 ? 'fence' : 'box';
+    S.obstacles.push({ x: W + 60, w: 34 + Math.random() * 18, h: 34 + Math.random() * 26, type });
+  }
+}
+
+/* ================= 更新 ================= */
+function update() {
+  if (S.mode !== 'play') { S.t++; return; }
+  S.t++;
+
+  // スピード（徐々に上昇 + ブースト）
+  S.baseSpeed = 5 + Math.min(3.5, S.dist / 4000);
+  S.speed = S.boostT > 0 ? S.baseSpeed * 1.65 : S.baseSpeed;
+  if (S.boostT > 0) S.boostT--;
+  S.dist += S.speed * 0.55;
+
+  // スタミナは走るほど減る
+  S.stamina -= 0.055 + S.speed * 0.004;
+  if (S.stamina <= 0) { S.stamina = 0; gameOver(); return; }
+
+  // うさぎ物理
+  rabbit.vy += 0.72;
+  rabbit.y += rabbit.vy;
+  if (rabbit.y >= GROUND_Y) { rabbit.y = GROUND_Y; rabbit.vy = 0; rabbit.jumps = 0; }
+  rabbit.anim += S.speed * 0.06;
+  if (S.hurtT > 0) S.hurtT--;
+
+  spawn();
+
+  // アイテム移動 & 取得
+  const rx = 120, rw = 56, rh = 64;
+  for (const it of S.items) it.x -= S.speed;
+  S.items = S.items.filter(it => {
+    if (it.x < -60) return false;
+    const iy = it.y - 20;
+    if (rx < it.x + 30 && rx + rw > it.x && rabbit.y - rh < iy + 30 && rabbit.y > iy - 30) {
+      collect(it);
+      return false;
+    }
+    return true;
+  });
+
+  // 障害物移動 & 衝突
+  for (const ob of S.obstacles) ob.x -= S.speed;
+  S.obstacles = S.obstacles.filter(ob => {
+    if (ob.x < -80) return false;
+    if (S.hurtT === 0 &&
+        rx + 10 < ob.x + ob.w && rx + rw - 10 > ob.x &&
+        rabbit.y > GROUND_Y - ob.h + 6) {
+      S.stamina = Math.max(0, S.stamina - 16);
+      S.hurtT = 60;
+      msg(rx + 30, rabbit.y - 80, '-16', '#ff4d36');
+      if (S.stamina <= 0) gameOver();
+    }
+    return true;
+  });
+
+  // パーティクル
+  for (const p of S.particles) { p.x += p.vx; p.y += p.vy; p.vy += 0.15; p.t--; }
+  S.particles = S.particles.filter(p => p.t > 0);
+  for (const m of S.msgs) { m.y -= 0.8; m.t--; }
+  S.msgs = S.msgs.filter(m => m.t > 0);
+}
+
+function collect(it) {
+  if (it.type === 'carrot') {
+    S.stamina = Math.min(100, S.stamina + 22);
+    msg(it.x, it.y - 40, '+スタミナ', '#ff9d3c');
+  } else if (it.type === 'timothy') {
+    S.stamina = Math.min(100, S.stamina + 38);
+    msg(it.x, it.y - 40, '+スタミナ大', '#c8b45a');
+  } else {
+    S.boostT = 60 * 6;
+    msg(it.x, it.y - 40, 'スピードUP!', '#43e6a0');
+  }
+  for (let i = 0; i < 10; i++) puff(it.x, it.y - 10);
+}
+
+function gameOver() {
+  S.mode = 'over';
+  if (S.dist > S.best) {
+    S.best = Math.floor(S.dist);
+    localStorage.setItem('usagirun_best', S.best);
+  }
+}
+
+function puff(x, y) {
+  S.particles.push({ x, y, vx: (Math.random() - .5) * 3, vy: -Math.random() * 2.5, t: 24 + Math.random() * 12 });
+}
+function msg(x, y, text, color) { S.msgs.push({ x, y, text, color, t: 60 }); }
+
+/* ================= 描画 ================= */
+function px(x, y, w, h, c) { ctx.fillStyle = c; ctx.fillRect(Math.round(x), Math.round(y), w, h); }
+
+// 疑似乱数（背景の飾りを毎フレーム同じ位置に出すため）
+function hash(n) { const s = Math.sin(n * 127.1) * 43758.5453; return s - Math.floor(s); }
+
+function drawBiome(b, alpha, offset) {
+  ctx.globalAlpha = alpha;
+  const B = BIOMES[b];
+
+  // 空（グラデ2段）
+  px(0, 0, W, H * .45, B.sky[0]);
+  px(0, H * .45, W, GROUND_Y - H * .45, B.sky[1]);
+
+  if (b === 2) {
+    // 家の中: 壁 + 窓 + 額縁
+    px(0, 0, W, GROUND_Y, B.sky[0]);
+    for (let i = 0; i < 3; i++) {
+      const wx = ((i * 420 - offset * 0.3) % (W + 420) + W + 420) % (W + 420) - 210;
+      px(wx, 70, 150, 110, '#8ecae6');           // 窓
+      px(wx, 70, 150, 8, '#7d544f'); px(wx, 172, 150, 8, '#7d544f');
+      px(wx, 70, 8, 110, '#7d544f'); px(wx + 142, 70, 8, 110, '#7d544f');
+      px(wx + 71, 70, 8, 110, '#7d544f');
+      px(wx + 260, 100, 70, 54, '#7d544f');      // 額縁
+      px(wx + 266, 106, 58, 42, B.accent);
+    }
+  } else {
+    // 遠景の丘 / 対岸
+    for (let i = 0; i < 8; i++) {
+      const hx = ((i * 260 - offset * 0.25) % (W + 300) + W + 300) % (W + 300) - 150;
+      const hh = 60 + hash(i + b * 9) * 70;
+      px(hx, GROUND_Y - hh - (b === 1 ? 70 : 0), 220, hh, B.far);
+    }
+    // 雲
+    for (let i = 0; i < 5; i++) {
+      const cx2 = ((i * 340 - offset * 0.15) % (W + 400) + W + 400) % (W + 400) - 200;
+      const cy = 40 + hash(i * 3 + b) * 90;
+      px(cx2, cy, 90, 18, 'rgba(255,255,255,.85)');
+      px(cx2 + 18, cy - 12, 54, 14, 'rgba(255,255,255,.85)');
+    }
+  }
+
+  if (b === 1) {
+    // 川（きらめき付き）
+    px(0, GROUND_Y - 70, W, 70, B.mid);
+    for (let i = 0; i < 14; i++) {
+      const sx = ((i * 140 - offset * 0.9) % (W + 140) + W + 140) % (W + 140) - 70;
+      const sy = GROUND_Y - 62 + hash(i * 7) * 52;
+      px(sx, sy, 22, 3, 'rgba(255,255,255,.5)');
+    }
+  }
+
+  // 地面
+  px(0, GROUND_Y, W, 14, B.ground);
+  px(0, GROUND_Y + 14, W, H - GROUND_Y - 14, B.dirt);
+  // 地面の飾り（草/板の継ぎ目）
+  for (let i = 0; i < 26; i++) {
+    const gx2 = ((i * 90 - offset) % (W + 90) + W + 90) % (W + 90) - 45;
+    if (b === 2) px(gx2, GROUND_Y + 2, 3, H - GROUND_Y, 'rgba(0,0,0,.18)');
+    else { px(gx2, GROUND_Y - 6, U, 6, B.mid); px(gx2 + 6, GROUND_Y - 4, U, 4, B.mid); }
+  }
+  // 中景の飾り
+  for (let i = 0; i < 6; i++) {
+    const dx = ((i * 300 - offset * 0.6) % (W + 340) + W + 340) % (W + 340) - 170;
+    if (b === 0) { // 花
+      px(dx, GROUND_Y - 14, U, 14, '#4a7a3a');
+      px(dx - 4, GROUND_Y - 20, 12, 8, B.accent);
+    } else if (b === 1) { // 葦
+      px(dx, GROUND_Y - 26, U, 26, '#4a7a3a');
+      px(dx - 2, GROUND_Y - 32, 8, 10, '#8a6f52');
+    } else { // 家具の影
+      px(dx, GROUND_Y - 60, 54, 60, 'rgba(0,0,0,.14)');
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawRabbit() {
+  const x = 120, yTop = rabbit.y - 64;
+  const hop = rabbit.y >= GROUND_Y ? Math.abs(Math.sin(rabbit.anim)) * 4 : 0;
+  const y = yTop - hop;
+  const blink = (S.t % 200) > 194;
+  if (S.hurtT > 0 && Math.floor(S.t / 4) % 2 === 0) return; // 被弾点滅
+
+  const white = '#e8e6df', dark = '#050607', pink = '#ff4d36';
+  // 耳（走りに合わせて少し倒れる）
+  const earLean = rabbit.y < GROUND_Y ? 6 : Math.sin(rabbit.anim) * 3;
+  px(x + 10 + earLean, y - 22, 8, 26, white);
+  px(x + 30 + earLean, y - 22, 8, 26, white);
+  px(x + 13 + earLean, y - 17, 3, 16, pink);
+  px(x + 33 + earLean, y - 17, 3, 16, pink);
+  // 体
+  px(x, y, 56, 40, white);
+  // 目
+  if (!blink) px(x + 40, y + 12, 6, 8, dark); else px(x + 40, y + 16, 6, 2, dark);
+  // 鼻
+  px(x + 52, y + 22, 4, 4, pink);
+  // しっぽ
+  px(x - 8, y + 10, 10, 10, '#fff');
+  // 足（走りアニメ）
+  const leg = rabbit.y >= GROUND_Y ? Math.sin(rabbit.anim * 2) * 6 : 4;
+  px(x + 6 + leg, y + 40, 14, 8, white);
+  px(x + 34 - leg, y + 40, 14, 8, white);
+}
+
+function drawItem(it) {
+  const x = it.x, y = it.y - 24;
+  if (it.type === 'carrot') {
+    px(x + 8, y + 8, 12, 20, '#ff9d3c');
+    px(x + 10, y + 24, 8, 6, '#f07c1f');
+    px(x + 8, y, 5, 9, '#4a9a3a'); px(x + 15, y, 5, 9, '#4a9a3a');
+  } else if (it.type === 'timothy') {
+    px(x + 12, y + 4, 4, 26, '#c8b45a');
+    px(x + 6, y, 6, 12, '#d9c76a'); px(x + 16, y, 6, 12, '#d9c76a');
+    px(x + 11, y - 5, 6, 10, '#d9c76a');
+  } else { // おもちゃボール
+    px(x + 6, y + 8, 18, 18, '#43e6a0');
+    px(x + 6, y + 14, 18, 5, '#2aa876');
+    px(x + 10, y + 11, 5, 4, 'rgba(255,255,255,.7)');
+  }
+}
+
+function drawObstacle(ob) {
+  const y = GROUND_Y - ob.h;
+  if (ob.type === 'rock') {
+    px(ob.x, y + 6, ob.w, ob.h - 6, '#8a8f94');
+    px(ob.x + 5, y, ob.w - 10, 10, '#8a8f94');
+    px(ob.x + 6, y + 8, 8, 6, '#b9bec3');
+  } else if (ob.type === 'fence') {
+    px(ob.x, y, 8, ob.h, '#7a5a3a');
+    px(ob.x + ob.w - 8, y, 8, ob.h, '#7a5a3a');
+    px(ob.x - 4, y + 6, ob.w + 8, 8, '#8d6e4a');
+    px(ob.x - 4, y + ob.h - 16, ob.w + 8, 8, '#8d6e4a');
+  } else { // 段ボール箱
+    px(ob.x, y, ob.w, ob.h, '#c9a06a');
+    px(ob.x, y, ob.w, 8, '#a97e4a');
+    px(ob.x + ob.w / 2 - 3, y, 6, ob.h, '#a97e4a');
+  }
+}
+
+function drawHUD() {
+  ctx.font = '700 16px "IBM Plex Mono", monospace';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#050607';
+  ctx.globalAlpha = .55;
+  px(16, 14, 300, 66, '#050607');
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#e8e6df';
+  ctx.fillText(`${Math.floor(S.dist)} m`, 28, 38);
+  // スタミナバー
+  px(28, 48, 200, 12, '#2e353b');
+  const st = Math.max(0, S.stamina) / 100;
+  px(28, 48, 200 * st, 12, st > .35 ? '#43e6a0' : '#ff4d36');
+  if (S.boostT > 0) {
+    ctx.fillStyle = '#43e6a0';
+    ctx.font = '700 12px "IBM Plex Mono", monospace';
+    ctx.fillText('SPEED UP!', 240, 58);
+  }
+  // バイオーム名
+  ctx.textAlign = 'right';
+  ctx.font = '12px "IBM Plex Mono", monospace';
+  ctx.fillStyle = 'rgba(5,6,7,.6)';
+  ctx.fillText(BIOMES[biomeIndex(S.dist)].name, W - 20, 30);
+}
+
+function drawCenter(lines) {
+  ctx.globalAlpha = .62;
+  px(0, 0, W, H, '#050607');
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'center';
+  lines.forEach(([text, size, color, dy]) => {
+    ctx.font = `900 ${size}px 'Zen Kaku Gothic New', sans-serif`;
+    ctx.fillStyle = color;
+    ctx.fillText(text, W / 2, H / 2 + dy);
+  });
+}
+
+function draw() {
+  const b = biomeIndex(S.dist);
+  const blend = biomeBlend(S.dist);
+  const offset = S.dist * 2.2;
+  drawBiome(b, 1, offset);
+  if (blend > 0) drawBiome((b + 1) % BIOMES.length, blend, offset);
+
+  for (const ob of S.obstacles) drawObstacle(ob);
+  for (const it of S.items) drawItem(it);
+  drawRabbit();
+  for (const p of S.particles) px(p.x, p.y, 5, 5, 'rgba(255,255,255,.8)');
+  for (const m of S.msgs) {
+    ctx.font = '700 15px "Zen Kaku Gothic New", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.globalAlpha = Math.min(1, m.t / 30);
+    ctx.fillStyle = m.color;
+    ctx.fillText(m.text, m.x, m.y);
+    ctx.globalAlpha = 1;
+  }
+  drawHUD();
+
+  if (S.mode === 'title') {
+    drawCenter([
+      ['USAGI RUN', 52, '#e8e6df', -40],
+      ['ニンジンとチモシーでスタミナ回復、おもちゃでスピードUP', 15, '#9aa4ae', 8],
+      ['スタミナが切れる前に、どこまでも走ろう', 15, '#9aa4ae', 34],
+      ['タップ / JUMPボタン で スタート', 18, '#43e6a0', 78],
+    ]);
+  } else if (S.mode === 'over') {
+    drawCenter([
+      ['ここまで！', 44, '#e8e6df', -52],
+      [`きろく ${Math.floor(S.dist)} m`, 26, '#ff9d3c', 0],
+      [`ベスト ${Math.max(S.best, Math.floor(S.dist))} m`, 18, '#9aa4ae', 34],
+      ['タップでもういちど', 18, '#43e6a0', 82],
+    ]);
+  }
+}
+
+/* ================= ループ ================= */
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
